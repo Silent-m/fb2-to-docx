@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Convert an FB2 (FictionBook 2) file to DOCX.
+
+Usage:
+    python fb2_to_docx.py book.fb2 [output.docx]
+"""
+import argparse
+import base64
+import io
+import re
+import sys
+import zipfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
+from docx.shared import Inches
+
+MAX_IMAGE_WIDTH = Inches(6)
+INLINE_TAGS = {
+    "strong": "bold",
+    "emphasis": "italic",
+    "strikethrough": "strike",
+    "sup": "superscript",
+    "sub": "subscript",
+    "code": "code",
+}
+
+
+def local(tag):
+    """Strip the XML namespace from a tag name."""
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def get_href(el):
+    for key, value in el.attrib.items():
+        if local(key) == "href":
+            return value.lstrip("#")
+    return None
+
+
+def clean(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def plain_text(el):
+    return clean("".join(el.itertext())).strip()
+
+
+def find(el, *path):
+    """Find a descendant by local tag names, ignoring namespaces."""
+    for name in path:
+        if el is None:
+            return None
+        el = next((c for c in el if local(c.tag) == name), None)
+    return el
+
+
+class Converter:
+    def __init__(self, root):
+        self.root = root
+        self.doc = Document()
+        self.binaries = {
+            b.get("id"): base64.b64decode(b.text or "")
+            for b in root
+            if local(b.tag) == "binary" and b.get("id")
+        }
+
+    # ---------- inline content ----------
+    def put(self, par, text, fmt):
+        text = clean(text)
+        if not text:
+            return
+        run = par.add_run(text)
+        run.bold = "bold" in fmt or None
+        run.italic = "italic" in fmt or None
+        run.font.strike = "strike" in fmt or None
+        run.font.superscript = "superscript" in fmt or None
+        run.font.subscript = "subscript" in fmt or None
+        if "code" in fmt:
+            run.font.name = "Courier New"
+
+    def add_runs(self, par, el, fmt=frozenset()):
+        if el.text:
+            self.put(par, el.text, fmt)
+        for child in el:
+            tag = local(child.tag)
+            if tag == "image":
+                data = self.binaries.get(get_href(child))
+                if data:
+                    try:
+                        par.add_run().add_picture(io.BytesIO(data), height=Inches(0.25))
+                    except Exception:
+                        pass
+            else:
+                new_fmt = fmt
+                if tag in INLINE_TAGS:
+                    new_fmt = fmt | {INLINE_TAGS[tag]}
+                elif tag == "a" and child.get("type") == "note":
+                    new_fmt = fmt | {"superscript"}
+                self.add_runs(par, child, new_fmt)
+            if child.tail:
+                self.put(par, child.tail, fmt)
+
+    def para(self, el, style=None, align=None, fmt=frozenset()):
+        par = self.doc.add_paragraph(style=style)
+        self.add_runs(par, el, fmt)
+        if align is not None:
+            par.alignment = align
+        return par
+
+    # ---------- block content ----------
+    def image(self, el):
+        data = self.binaries.get(get_href(el))
+        if not data:
+            return
+        try:
+            pic = self.doc.add_picture(io.BytesIO(data))
+        except Exception as exc:
+            print(f"Warning: skipped image {get_href(el)!r}: {exc}", file=sys.stderr)
+            return
+        if pic.width > MAX_IMAGE_WIDTH:
+            pic.height = int(pic.height * MAX_IMAGE_WIDTH / pic.width)
+            pic.width = MAX_IMAGE_WIDTH
+        self.doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    def table(self, el):
+        rows = [r for r in el if local(r.tag) == "tr"]
+        if not rows:
+            return
+        cols = max(len(list(r)) for r in rows) or 1
+        table = self.doc.add_table(rows=len(rows), cols=cols)
+        table.style = "Table Grid"
+        for r, row in enumerate(rows):
+            for c, cell_el in enumerate(row):
+                cell_par = table.cell(r, c).paragraphs[0]
+                fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
+                self.add_runs(cell_par, cell_el, fmt)
+
+    def block(self, el, depth, style=None):
+        for child in el:
+            tag = local(child.tag)
+            if tag == "section":
+                self.block(child, depth + 1)
+            elif tag == "title":
+                text = " ".join(plain_text(p) for p in child if local(p.tag) == "p")
+                if text:
+                    self.doc.add_heading(text, level=min(depth, 9))
+            elif tag in ("p", "v"):
+                self.para(child, style)
+            elif tag == "subtitle":
+                self.para(child, align=WD_ALIGN_PARAGRAPH.CENTER, fmt=frozenset({"bold"}))
+            elif tag == "empty-line":
+                self.doc.add_paragraph()
+            elif tag == "image":
+                self.image(child)
+            elif tag in ("epigraph", "cite"):
+                self.block(child, depth, "Quote")
+            elif tag in ("poem", "annotation"):
+                self.block(child, depth, style)
+            elif tag == "stanza":
+                self.block(child, depth, style)
+                self.doc.add_paragraph()
+            elif tag in ("text-author", "date"):
+                self.para(child, style, WD_ALIGN_PARAGRAPH.RIGHT, frozenset({"italic"}))
+            elif tag == "table":
+                self.table(child)
+
+    # ---------- document ----------
+    def convert(self):
+        info = find(self.root, "description", "title-info")
+        book_title = plain_text(find(info, "book-title")) if find(info, "book-title") is not None else ""
+        authors = []
+        if info is not None:
+            for a in (c for c in info if local(c.tag) == "author"):
+                name = " ".join(
+                    plain_text(n) for n in a
+                    if local(n.tag) in ("first-name", "middle-name", "last-name")
+                )
+                if name:
+                    authors.append(name)
+
+        self.doc.core_properties.title = book_title
+        self.doc.core_properties.author = ", ".join(authors)
+
+        cover = find(info, "coverpage")
+        if cover is not None:
+            for img in cover:
+                if local(img.tag) == "image":
+                    self.image(img)
+            self.doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+
+        bodies = [b for b in self.root if local(b.tag) == "body"]
+        for i, body in enumerate(bodies):
+            if i == 0 and find(body, "title") is None:
+                if book_title:
+                    self.doc.add_heading(book_title, level=0)
+                if authors:
+                    self.doc.add_paragraph(", ".join(authors)).alignment = WD_ALIGN_PARAGRAPH.CENTER
+            if i > 0:
+                self.doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+                if find(body, "title") is None and body.get("name") == "notes":
+                    self.doc.add_heading("Notes", level=1)
+            self.block(body, 0)
+        return self.doc
+
+
+def read_fb2(path):
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as zf:
+            name = next((n for n in zf.namelist() if n.lower().endswith(".fb2")), None)
+            if name is None:
+                sys.exit(f"No .fb2 file found inside {path}")
+            return zf.read(name)
+    return Path(path).read_bytes()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Convert FB2 to DOCX")
+    ap.add_argument("input", help="input .fb2 or .fb2.zip file")
+    ap.add_argument("output", nargs="?", help="output .docx file")
+    args = ap.parse_args()
+
+    src = Path(args.input)
+    out = Path(args.output) if args.output else src.with_name(
+        re.sub(r"(\.fb2)?(\.zip)?$", "", src.name, flags=re.I) + ".docx"
+    )
+
+    root = ET.fromstring(read_fb2(src))  # honours the file's declared encoding
+    Converter(root).convert().save(out)
+    print(f"Saved {out}")
+
+
+if __name__ == "__main__":
+    main()
